@@ -1,0 +1,109 @@
+def buildAll = false
+def affectedModules = [] as Set
+def task = "assemble"
+
+def run(String cmd) {
+    isUnix() ? sh(cmd) : bat(cmd)
+}
+
+def runStdout(String cmd) {
+    // '@' stops bat from echoing the command into stdout
+    isUnix() ? sh(script: cmd, returnStdout: true) : bat(script: "@${cmd}", returnStdout: true)
+}
+
+def gradlew(String args) {
+    isUnix() ? sh("./gradlew ${args}") : bat("gradlew.bat ${args}")
+}
+
+def isModule(String dir) {
+    fileExists("${dir}/build.gradle") || fileExists("${dir}/build.gradle.kts")
+}
+
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+        timeout(time: 60, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    tools {
+        jdk 'OPENJDK_11'
+    }
+
+    stages {
+        stage("Analyze Changes") {
+            steps {
+                script {
+                    List<String> changes = []
+
+                    if (env.CHANGE_ID) {
+                        echo "Pull Request Trigger"
+                        task = "classes"
+                        run("git fetch --no-tags origin +refs/heads/${env.CHANGE_TARGET}:refs/remotes/origin/${env.CHANGE_TARGET}")
+                        // three-dot diff: only changes introduced by the PR, not commits on the target branch
+                        changes = runStdout("git --no-pager diff --name-only origin/${env.CHANGE_TARGET}...HEAD")
+                            .readLines()*.trim().findAll()
+                    } else if (currentBuild.getBuildCauses('hudson.model.Cause$UserIdCause')) {
+                        echo "Manual Trigger"
+                        buildAll = true
+                    } else {
+                        echo "Push Trigger"
+                        currentBuild.changeSets.each { cs ->
+                            cs.items.each { entry ->
+                                entry.affectedFiles.each { file ->
+                                    changes << file.path
+                                }
+                            }
+                        }
+                        if (!changes) {
+                            echo "No changesets (likely first build), building everything"
+                            buildAll = true
+                        }
+                    }
+
+                    def rootTriggers = [
+                        "build.gradle", "build.gradle.kts",
+                        "settings.gradle", "settings.gradle.kts",
+                        "gradle.properties", "Jenkinsfile"
+                    ]
+
+                    for (path in changes) {
+                        def top = path.tokenize("/")[0]
+                        if (path in rootTriggers || top in ["gradle", "buildSrc", "common"]) {
+                            buildAll = true
+                            break
+                        }
+                        if (path.contains("/") && isModule(top)) {
+                            affectedModules << top
+                        }
+                    }
+
+                    if (buildAll) {
+                        affectedModules.clear()
+                        echo "Building all modules"
+                    } else if (affectedModules) {
+                        echo "Building affected modules: ${affectedModules.join(', ')}"
+                    } else {
+                        echo "No buildable module changes, skipping build"
+                    }
+                }
+            }
+        }
+
+        stage("Build") {
+            when {
+                expression { buildAll || affectedModules }
+            }
+            steps {
+                script {
+                    // Gradle builds project dependencies of a target automatically (Maven's -am is implicit)
+                    def target = buildAll ? task : affectedModules.collect { ":${it}:${task}" }.join(" ")
+                    gradlew("clean ${target} --parallel -x test")
+                }
+            }
+        }
+    }
+}
