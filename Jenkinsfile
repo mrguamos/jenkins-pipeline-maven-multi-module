@@ -1,6 +1,6 @@
 def buildAll = false
+def pullRequest = false
 def affectedModules = [] as Set
-def goal = "package"
 
 def run(String cmd) {
     isUnix() ? sh(cmd) : bat(cmd)
@@ -9,6 +9,26 @@ def run(String cmd) {
 def runStdout(String cmd) {
     // '@' stops bat from echoing the command into stdout
     isUnix() ? sh(script: cmd, returnStdout: true) : bat(script: "@${cmd}", returnStdout: true)
+}
+
+def runStatus(String cmd) {
+    isUnix() ? sh(script: cmd, returnStatus: true) : bat(script: cmd, returnStatus: true)
+}
+
+def changedFiles(String range) {
+    // --no-renames lists a moved file under both its old and its new path
+    runStdout("git --no-pager diff --name-only --no-renames ${range}").readLines()*.trim().findAll()
+}
+
+def moduleOf(String path) {
+    def parts = path.tokenize("/")
+    for (int i = parts.size() - 1; i > 0; i--) {
+        def dir = parts[0..<i].join("/")
+        if (fileExists("${dir}/pom.xml")) {
+            return dir
+        }
+    }
+    return null
 }
 
 pipeline {
@@ -34,37 +54,33 @@ pipeline {
 
                     if (env.CHANGE_ID) {
                         echo "Pull Request Trigger"
-                        goal = "compile"
+                        pullRequest = true
                         run("git fetch --no-tags origin +refs/heads/${env.CHANGE_TARGET}:refs/remotes/origin/${env.CHANGE_TARGET}")
                         // three-dot diff: only changes introduced by the PR, not commits on the target branch
-                        changes = runStdout("git --no-pager diff --name-only origin/${env.CHANGE_TARGET}...HEAD")
-                            .readLines()*.trim().findAll()
+                        changes = changedFiles("origin/${env.CHANGE_TARGET}...HEAD")
                     } else if (currentBuild.getBuildCauses('hudson.model.Cause$UserIdCause')) {
                         echo "Manual Trigger"
                         buildAll = true
                     } else {
                         echo "Push Trigger"
-                        currentBuild.changeSets.each { cs ->
-                            cs.items.each { entry ->
-                                entry.affectedFiles.each { file ->
-                                    changes << file.path
-                                }
-                            }
-                        }
-                        if (!changes) {
-                            echo "No changesets (likely first build), building everything"
+                        def lastGood = env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
+                        if (lastGood && runStatus("git merge-base --is-ancestor ${lastGood} HEAD") == 0) {
+                            // since the last green build, so a module broken by an earlier push is built again
+                            changes = changedFiles("${lastGood} HEAD")
+                        } else {
+                            echo "No last successful commit in this history, building everything"
                             buildAll = true
                         }
                     }
 
                     for (path in changes) {
-                        def top = path.tokenize("/")[0]
-                        if (path == "pom.xml" || path == "Jenkinsfile" || top == "common") {
+                        if (path == "pom.xml" || path == "Jenkinsfile") {
                             buildAll = true
                             break
                         }
-                        if (path.contains("/") && fileExists("${top}/pom.xml")) {
-                            affectedModules << top
+                        def module = moduleOf(path)
+                        if (module) {
+                            affectedModules << module
                         }
                     }
 
@@ -72,7 +88,7 @@ pipeline {
                         affectedModules.clear()
                         echo "Building all modules"
                     } else if (affectedModules) {
-                        echo "Building affected modules: ${affectedModules.join(', ')}"
+                        echo "Changed modules: ${affectedModules.join(', ')}"
                     } else {
                         echo "No buildable module changes, skipping build"
                     }
@@ -86,8 +102,20 @@ pipeline {
             }
             steps {
                 script {
-                    def moduleArgs = buildAll ? "" : "-pl ${affectedModules.join(',')} -am"
-                    run("mvn clean ${goal} ${moduleArgs} -B -DskipTests -Pbuild -T 1C")
+                    def goal = pullRequest ? "test" : "package -DskipTests"
+                    def moduleArgs = ""
+                    if (!buildAll) {
+                        // Maven 3 with -am and -amd together leaves out the other dependencies of the dependents,
+                        // so list the dependents first, then build that list with -am
+                        def listFile = "${pwd(tmp: true)}/dependents.txt"
+                        run("mvn help:active-profiles -pl ${affectedModules.join(',')} -amd -B -q -Pbuild \"-Doutput=${listFile}\"")
+                        def projects = readFile(listFile).readLines()
+                            .findAll { it.startsWith("Active Profiles for Project '") }
+                            .collect { it.split("'")[1].tokenize(":")[0..1].join(":") }
+                        echo "Building with dependents: ${projects.join(', ')}"
+                        moduleArgs = "-pl ${projects.join(',')} -am"
+                    }
+                    run("mvn clean ${goal} ${moduleArgs} -B -Pbuild -T 1C")
                 }
             }
         }
